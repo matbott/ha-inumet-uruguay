@@ -20,10 +20,11 @@ from .coordinator import InumetDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-# Clean (no-alert) Inumet map, used when no warnings are active because the
-# stale mapaMerge URL of an empty feed may point to a deleted image.
-_CLEAN_ALERT_MAP_URL = (
-    "https://www.inumet.gub.uy/reportes/riesgo/img/GeneralAlertsIA.png"
+# Static map template used by Inumet for the alert map (same center/zoom/size).
+# The API key is not ours: it is read from the mapaMerge URL Inumet publishes.
+_STATIC_MAP_TEMPLATE = (
+    "https://maps.googleapis.com/maps/api/staticmap"
+    "?center=-32.65925,-55.79090&zoom=7&size=570x630"
 )
 
 
@@ -72,21 +73,35 @@ def _with_cache_buster(base_url: str, buster: str | None) -> str:
     return f"{base_url}{sep}v={buster}"
 
 
+def _clean_alert_map_url(data: dict) -> str | None:
+    """Build a clean (no-alert) map URL using Inumet's own staticmap key."""
+    from urllib.parse import parse_qs, urlsplit
+
+    for payload in (data.get("adv_gral") or {}, data.get("avisos") or {}):
+        base_url = payload.get("mapaMerge") or ""
+        query = parse_qs(urlsplit(base_url).query)
+        key = (query.get("key") or [None])[0]
+        if key:
+            sep = "&" if "?" in _STATIC_MAP_TEMPLATE else "?"
+            return f"{_STATIC_MAP_TEMPLATE}{sep}key={key}"
+    return None
+
+
 def _get_alert_map_url(data: dict | None) -> str | None:
     """Safely generate the alert map URL with a cache buster."""
     payload = _select_alert_payload(data)
     if not payload or not (base_url := payload.get("mapaMerge")):
         return None
 
-    # When neither feed has active warnings Inumet keeps the last mapaMerge URL
-    # in avisoGral.mch, but the image itself is removed from the server (404).
-    # Fall back to the clean map (GeneralAlertsIA.png) so the entity is not a
-    # broken image during quiet days.
+    # When no feed has active warnings Inumet keeps the last mapaMerge URL in
+    # avisoGral.mch, but the image itself has been removed from the server
+    # (404). Fall back to a clean static map built with the same API key
+    # Inumet publishes in mapaMerge, so the entity is not a broken image.
     if not data.get("has_alerts") and not (
         (data.get("adv_gral") or {}).get("advertencias")
         or (data.get("avisos") or {}).get("advertencias")
     ):
-        return _CLEAN_ALERT_MAP_URL
+        return _clean_alert_map_url(data)
 
     return _with_cache_buster(base_url, _map_timestamp(payload))
 
