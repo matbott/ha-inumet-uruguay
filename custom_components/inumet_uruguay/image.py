@@ -20,26 +20,75 @@ from .coordinator import InumetDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
+# Clean (no-alert) Inumet map, used when no warnings are active because the
+# stale mapaMerge URL of an empty feed may point to a deleted image.
+_CLEAN_ALERT_MAP_URL = (
+    "https://www.inumet.gub.uy/reportes/riesgo/img/GeneralAlertsIA.png"
+)
+
+
+def _select_alert_payload(data: dict | None) -> dict | None:
+    """Return the alert feed whose map is the one currently published.
+
+    ``advGral.mch`` is the general warnings feed and ``avisoGral.mch`` the
+    special notices feed. The special feed keeps its last mapaMerge URL even
+    when it has no warnings (and that image is deleted from the server: 404),
+    so it can only be used when it actually has active notices.
+    """
+    if not data:
+        return None
+    adv_gral = data.get("adv_gral") or {}
+    avisos = data.get("avisos") or {}
+
+    candidates = [adv_gral] if adv_gral.get("advertencias") else []
+    candidates.append(avisos)
+    for payload in candidates:
+        if payload.get("mapaMerge"):
+            return payload
+    return adv_gral or avisos or None
+
+
+def _map_timestamp(payload: dict) -> str | None:
+    """Return a stable cache-buster for a map URL.
+
+    Inumet embeds a unique ``mapaMergeNombreImagen`` (e.g.
+    ``mapaMerge1798221540777.png``) and a ``fechaActualizacion`` that change on
+    every new map. Using them (instead of the coordinator poll timestamp) keeps
+    the URL identical between polls of the same map, so the browser cache and
+    the HA image proxy can actually reuse it, and only changes when Inumet
+    publishes a new map.
+    """
+    if name := payload.get("mapaMergeNombreImagen"):
+        return str(name)
+    if updated := payload.get("fechaActualizacion"):
+        return str(updated).replace(" ", "").replace(":", "").replace("-", "")
+    return None
+
+
+def _with_cache_buster(base_url: str, buster: str | None) -> str:
+    if not buster:
+        return base_url
+    sep = "&" if "?" in base_url else "?"
+    return f"{base_url}{sep}v={buster}"
+
 
 def _get_alert_map_url(data: dict | None) -> str | None:
     """Safely generate the alert map URL with a cache buster."""
-    if not data:
-        return None
-    alert_data = data.get("adv_gral") or {}
-    if not alert_data.get("advertencias"):
-        alert_data = data.get("avisos") or alert_data
-    if not (base_url := alert_data.get("mapaMerge")):
+    payload = _select_alert_payload(data)
+    if not payload or not (base_url := payload.get("mapaMerge")):
         return None
 
-    if last_updated := data.get("last_updated_timestamp"):
-        timestamp = int(last_updated.timestamp())
+    # When neither feed has active warnings Inumet keeps the last mapaMerge URL
+    # in avisoGral.mch, but the image itself is removed from the server (404).
+    # Fall back to the clean map (GeneralAlertsIA.png) so the entity is not a
+    # broken image during quiet days.
+    if not data.get("has_alerts") and not (
+        (data.get("adv_gral") or {}).get("advertencias")
+        or (data.get("avisos") or {}).get("advertencias")
+    ):
+        return _CLEAN_ALERT_MAP_URL
 
-        if "?" in base_url:
-            return f"{base_url}&v={timestamp}"
-        else:
-            return f"{base_url}?v={timestamp}"
-
-    return base_url
+    return _with_cache_buster(base_url, _map_timestamp(payload))
 
 
 def _get_fwi_url_data() -> tuple[str, datetime]:
@@ -88,14 +137,12 @@ IMAGE_DESCRIPTIONS: tuple[InumetImageEntityDescription, ...] = (
         url_fn=_get_alert_map_url,
         last_updated_fn=lambda data: (
             dt_util.parse_datetime(
-                (data.get("adv_gral") or data.get("avisos") or {}).get(
-                    "fechaActualizacion"
-                )
+                (_select_alert_payload(data) or {}).get(
+                    "fechaActualizacion", ""
+                ).replace(" ", "T")
             )
             if data
-            and (data.get("adv_gral") or data.get("avisos") or {}).get(
-                "fechaActualizacion"
-            )
+            and (_select_alert_payload(data) or {}).get("fechaActualizacion")
             else None
         ),
     ),
